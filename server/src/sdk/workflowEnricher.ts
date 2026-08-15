@@ -9,7 +9,6 @@ import { createRemoteBrowserForValidation, destroyRemoteBrowser } from '../brows
 import logger from '../logger';
 import { v4 as uuid } from 'uuid';
 import { encrypt } from '../utils/auth';
-import Anthropic from '@anthropic-ai/sdk';
 import { callAnthropicWithTool } from './anthropicToolHelper';
 import { selectGroupCandidatesTool, assignFieldLabelsTool, filterFieldsByIntentTool, setListNameTool, verifyExtractionMatchTool, parseSearchIntentTool, selectBestUrlTool, classifyMultiSitePromptTool, selectMultipleUrlsTool } from './anthropicTools';
 
