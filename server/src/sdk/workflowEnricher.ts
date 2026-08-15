@@ -9,7 +9,8 @@ import { createRemoteBrowserForValidation, destroyRemoteBrowser } from '../brows
 import logger from '../logger';
 import { v4 as uuid } from 'uuid';
 import { encrypt } from '../utils/auth';
-import Anthropic from '@anthropic-ai/sdk';
+import { callAnthropicWithTool } from './anthropicToolHelper';
+import { selectGroupCandidatesTool, assignFieldLabelsTool, filterFieldsByIntentTool, setListNameTool, verifyExtractionMatchTool, parseSearchIntentTool, selectBestUrlTool, classifyMultiSitePromptTool, selectMultipleUrlsTool } from './anthropicTools';
 
 interface SimplifiedAction {
   action: string | typeof Symbol.asyncDispose;
@@ -425,26 +426,40 @@ export class WorkflowEnricher {
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<{
+          first: number;
+          second: number;
+          reason: string;
+          limit: number | null;
+        }>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 1024,
-          messages: [{
-            role: 'user',
-            content: [
-              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: screenshotBase64 } },
-              { type: 'text', text: userPrompt }
-            ]
-          }],
-          system: systemPrompt
+          maxTokens: 1024,
+          system: systemPrompt,
+          userMessage: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: screenshotBase64 } },
+            { type: 'text', text: userPrompt }
+          ],
+          tool: selectGroupCandidatesTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        if (typeof decision.first !== 'number' || typeof decision.second !== 'number') {
+          throw new Error('Invalid response: first and second must be numbers');
+        }
+
+        if (typeof decision.reason !== 'string') {
+          throw new Error('Invalid response: reason must be a string');
+        }
+
+        if (decision.limit !== null && decision.limit !== undefined && typeof decision.limit !== 'number') {
+          throw new Error('Invalid response: limit must be a number or null');
+        }
+
+        const limit = decision.limit || this.extractLimitFromPrompt(prompt) || null;
+        const parsed = WorkflowEnricher.parseGroupCandidates(decision, elementGroups, limit);
+        return WorkflowEnricher.buildDecisionFromCandidates(parsed.candidates, parsed.reasoning, limit);
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -1003,24 +1018,40 @@ Return a JSON object with this exact structure:
         }
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<any>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 2048,
+          maxTokens: 2048,
           temperature: 0.1,
-          messages: [{
-            role: 'user',
-            content: userPrompt
-          }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userPrompt,
+          tool: assignFieldLabelsTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        let labelMapping: Record<string, string>;
+        if (decision.fieldLabels) {
+          labelMapping = decision.fieldLabels;
+        } else {
+          labelMapping = decision;
+        }
+
+        const missingLabels: string[] = [];
+        Object.keys(fieldSamplesBatch).forEach(genericLabel => {
+          if (!labelMapping[genericLabel]) {
+            missingLabels.push(genericLabel);
+          }
+        });
+
+        if (missingLabels.length > 0) {
+          logger.warn(`LLM did not provide labels for: ${missingLabels.join(', ')}`);
+          missingLabels.forEach(label => {
+            labelMapping[label] = label;
+          });
+        }
+
+        return labelMapping;
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -1215,24 +1246,48 @@ Rules:
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<any>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 1024,
+          maxTokens: 1024,
           temperature: 0.1,
-          messages: [{
-            role: 'user',
-            content: userPrompt
-          }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userPrompt,
+          tool: filterFieldsByIntentTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        if (!Array.isArray(decision.selectedFields)) {
+          throw new Error('Invalid response: selectedFields must be an array');
+        }
+
+        if (typeof decision.confidence !== 'number' || decision.confidence < 0 || decision.confidence > 1) {
+          throw new Error('Invalid response: confidence must be a number between 0 and 1');
+        }
+
+        const filteredFields: Record<string, any> = Object.create(null);
+        for (const fieldName of decision.selectedFields) {
+          if (
+            fieldName !== '__proto__' &&
+            fieldName !== 'constructor' &&
+            fieldName !== 'prototype' &&
+            Object.hasOwn(labeledFields, fieldName)
+          ) {
+            filteredFields[fieldName] = labeledFields[fieldName];
+          } else {
+            logger.warn(`LLM selected field "${fieldName}" but it doesn't exist in labeled fields`);
+          }
+        }
+
+        const needsUserConfirmation = decision.confidence < 0.8 || Object.keys(filteredFields).length === 0;
+
+        return {
+          selectedFields: filteredFields,
+          confidence: decision.confidence,
+          reasoning: decision.reasoning || 'No reasoning provided',
+          needsUserConfirmation
+        };
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -1489,24 +1544,21 @@ Return ONLY the list name, nothing else:`;
           return 'List 1';
         }
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<{ listName: string }>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 20,
+          maxTokens: 80, // was 20 - a JSON-wrapped {"listName": "..."} tool call needs
+                         // headroom beyond the prior bare-text budget, especially for
+                         // names near the 50-char validation ceiling below.
           temperature: 0.1,
-          messages: [{
-            role: 'user',
-            content: userPrompt
-          }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userPrompt,
+          tool: setListNameTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        llmResponse = decision.listName;
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -1672,21 +1724,23 @@ Does this extraction match what the user asked for?`;
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<any>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 256,
+          maxTokens: 256,
           temperature: 0.1,
-          messages: [{ role: 'user', content: userMessage }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userMessage,
+          tool: verifyExtractionMatchTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        const matches = typeof decision.matches === 'boolean' ? decision.matches : true;
+        const confidence = typeof decision.confidence === 'number' ? decision.confidence : 0.5;
+        const reasoning = decision.reasoning || '';
+        logger.info(`[WorkflowEnricher] Verification result: matches=${matches} confidence=${confidence} - ${reasoning}`);
+        return { matches, confidence, reasoning };
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -2069,21 +2123,35 @@ Extract the search query, extraction goal, and limit. Return JSON only.`;
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const intent = await callAnthropicWithTool<{
+          searchQuery: string;
+          extractionGoal: string;
+          limit: number | null;
+        }>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 256,
+          maxTokens: 256,
           temperature: 0.1,
-          messages: [{ role: 'user', content: userMessage }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userMessage,
+          tool: parseSearchIntentTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        if (
+          typeof intent.searchQuery !== 'string' || intent.searchQuery.trim() === '' ||
+          typeof intent.extractionGoal !== 'string' || intent.extractionGoal.trim() === '' ||
+          (intent.limit !== undefined && intent.limit !== null && (typeof intent.limit !== 'number' || !Number.isSafeInteger(intent.limit) || intent.limit <= 0))
+        ) {
+          throw new Error('Invalid intent parsing response - missing required fields');
+        }
+
+        return {
+          searchQuery: intent.searchQuery,
+          extractionGoal: intent.extractionGoal,
+          limit: intent.limit || null
+        };
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -2126,7 +2194,11 @@ Extract the search query, extraction goal, and limit. Return JSON only.`;
 
       const intent = JSON.parse(jsonStr);
 
-      if (!intent.searchQuery || !intent.extractionGoal) {
+      if (
+        typeof intent.searchQuery !== 'string' || intent.searchQuery.trim() === '' ||
+        typeof intent.extractionGoal !== 'string' || intent.extractionGoal.trim() === '' ||
+        (intent.limit !== undefined && intent.limit !== null && (typeof intent.limit !== 'number' || !Number.isSafeInteger(intent.limit) || intent.limit <= 0))
+      ) {
         throw new Error('Invalid intent parsing response - missing required fields');
       }
 
@@ -2340,21 +2412,27 @@ Select the BEST result index (0-${searchResults.length - 1}). Return JSON only.`
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<any>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 256,
+          maxTokens: 256,
           temperature: 0.1,
-          messages: [{ role: 'user', content: userMessage }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userMessage,
+          tool: selectBestUrlTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        if (decision.selectedIndex === undefined || decision.selectedIndex < 0 || decision.selectedIndex >= searchResults.length) {
+          throw new Error(`Invalid selectedIndex: ${decision.selectedIndex}`);
+        }
+
+        return {
+          url: searchResults[decision.selectedIndex].url,
+          confidence: decision.confidence || 0.5,
+          reasoning: decision.reasoning || 'No reasoning provided'
+        };
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -2570,21 +2648,28 @@ multiSite = false when:
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<any>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 20,
+          maxTokens: 20,
           temperature: 0,
-          messages: [{ role: 'user', content: userMessage }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userMessage,
+          tool: classifyMultiSitePromptTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        if (typeof decision?.multiSite === 'boolean') {
+          logger.info(`[WorkflowEnricher] isMultiSitePrompt: ${decision.multiSite}`);
+          return decision.multiSite;
+        }
+
+        // Response received but not a valid boolean shape - fall through to
+        // the same silent `return false` the ollama/openai paths use below.
+        // Deliberately no log here, matching the original's silence for
+        // this specific case (only actual exceptions log, via the catch).
+        return false;
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
@@ -2712,21 +2797,35 @@ Return ONLY valid JSON: {"selectedIndices": [0, 2, 5], "reasoning": "one-line ex
         llmResponse = response.data.message.content;
 
       } else if (provider === 'anthropic') {
-        const anthropic = new Anthropic({
-          apiKey: llmConfig?.apiKey || process.env.ANTHROPIC_API_KEY
-        });
         const anthropicModel = resolveLlmModel(llmConfig?.model, 'anthropic');
 
-        const response = await anthropic.messages.create({
+        const decision = await callAnthropicWithTool<any>({
+          apiKey: llmConfig?.apiKey,
           model: anthropicModel,
-          max_tokens: 256,
+          maxTokens: 256,
           temperature: 0.1,
-          messages: [{ role: 'user', content: userMessage }],
-          system: systemPrompt
+          system: systemPrompt,
+          userMessage: userMessage,
+          tool: selectMultipleUrlsTool,
         });
 
-        const textContent = response.content.find((c: any) => c.type === 'text');
-        llmResponse = textContent?.type === 'text' ? textContent.text : '';
+        if (!Array.isArray(decision.selectedIndices) || decision.selectedIndices.length === 0) return fallback();
+
+        const seen = new Set<string>();
+        const result: Array<{ url: string; reasoning: string }> = [];
+        for (const idx of decision.selectedIndices) {
+          if (result.length >= cap) break;
+          if (typeof idx !== 'number' || idx < 0 || idx >= searchResults.length) continue;
+          try {
+            const domain = new URL(searchResults[idx].url).hostname;
+            if (!seen.has(domain)) {
+              seen.add(domain);
+              result.push({ url: searchResults[idx].url, reasoning: decision.reasoning || '' });
+            }
+          } catch { }
+        }
+
+        return result.length >= 2 ? result : fallback();
 
       } else if (provider === 'openai') {
         const openaiBaseUrl = llmConfig?.baseUrl || 'https://api.openai.com/v1';
